@@ -1,0 +1,247 @@
+# SPEC.md — Browser Overlay Detection Dashboard (Problem Statement 16)
+
+## 1. Overview & Privacy Boundary
+The **Browser Overlay Detection Dashboard** is an exam-integrity monitoring system that detects browser overlay extensions (e.g., Sider AI, Cluely, Grammarly, or custom floating panels) inside a candidate's monitored exam page, scores those signals on the server, and streams reviewable flags in real time to a proctor console designed to scale toward **500 concurrent candidates**.
+
+**Privacy & Ethics Boundary:**
+- Candidates are shown a clear, persistent `"Integrity monitoring is active"` notice before starting and during the exam.
+- **Metadata only:** No keystroke logging, no form-input text capture, and no screenshots/webcam/screen recording.
+- Flags assist human proctors for review (`flag for review`, never automated accusation).
+
+---
+
+## 2. Tech Stack (Strictly Scoped)
+- **Frontend (`client/`):** React (Vite) + TypeScript, Tailwind CSS, Lucide React, React Router, TanStack Query, Socket.IO Client, `@tanstack/react-virtual` (virtualised proctor grid), Recharts (report charts), Zod + React Hook Form.
+- **Detector (`client/src/detector/`):** Vanilla TypeScript module (`MutationObserver`, `getComputedStyle` scan, fingerprint matcher, focus/visibility listeners, batcher).
+- **Backend (`server/`):** Node.js + Express + TypeScript, Socket.IO + `@socket.io/redis-adapter`, Mongoose (MongoDB), `ioredis` (Redis), Zod, `bcrypt`, `jsonwebtoken`, `helmet`, `cors`, `express-rate-limit`.
+- **Load Testing (`server/loadtest/`):** Node.js Socket.IO client spawner (`spawnClients.js`).
+- **Demo Extension (`demo-extension/`):** Minimal Manifest V3 Chrome extension injecting a floating high-z-index overlay for live demo testing.
+
+---
+
+## 3. Requirements Checklist
+
+### Must Have (P0)
+- [ ] **AUTH-1:** Register, login, logout, protected routes, roles (`CANDIDATE`, `PROCTOR`, `ADMIN`), seeded demo users.
+- [ ] **EXAM-1:** Admin creates/updates exams (`title`, `startAt`, `endAt`, `sensitivity`), assigns candidates & proctors.
+- [ ] **SESS-1:** Candidate joins an assigned exam → creates/resumes a `Session` + joins Socket.IO exam room.
+- [ ] **DET-1:** Client detector implementing >= 4 techniques (`MutationObserver`, `z-index/fixed` scan, known-extension fingerprints, focus/visibility + shadow DOM/paste).
+- [ ] **DET-2:** Client signal batching & throttling every 2–3 seconds (no per-mutation emits; HTTP fallback if WS drops).
+- [ ] **DET-3:** Server-side scoring of signals into `LOW | MED | HIGH` flags with sliding window & debouncing.
+- [ ] **RT-1:** Real-time push (`flag:new`, `session:status`, `exam:summary`) to proctor exam room via Socket.IO.
+- [ ] **DASH-1:** Proctor live console: exam header with live counts, virtualised candidate grid (colour + icon + count), live flag feed.
+- [ ] **DASH-2:** Candidate drill-down: connection status, flag timeline with evidence, notes, mark reviewed + verdict (`SUSPICIOUS | CLEARED`).
+- [ ] **CAND-1:** Minimal exam-taking UI (MCQ + short-text questions, timer).
+- [ ] **PRIV-1:** Clear in-page `"Integrity monitoring is active"` notice; metadata-only collection.
+
+### Should Have (P1)
+- [ ] **RT-2:** `@socket.io/redis-adapter` for multi-instance horizontal scaling.
+- [ ] **HB-1:** Heartbeat every 10–15s (`ONLINE | OFFLINE | ENDED`, tab-focus lost, reconnection handling).
+- [ ] **CFG-1:** Admin-configurable fingerprint list & sensitivity thresholds (`GET/PATCH /admin/fingerprints`, `/admin/thresholds`).
+- [ ] **SCALE-1:** Load test script (`spawnClients.js`) targeting 500 concurrent clients + `docs/LOAD_TEST_REPORT.md`.
+- [ ] **REP-1:** Post-exam integrity report + export (`CSV` / `PDF`).
+- [ ] **EXT-1:** Reference test Chrome extension (`demo-extension/`) to reproduce an overlay live.
+
+### Optional / Bonus (P2)
+- [ ] **ANALYTICS-1:** Admin analytics (flags by type, by exam, false-positive rate from `CLEARED` verdicts).
+- [ ] **REPLAY-1:** Session flag timeline replay scrubber.
+
+---
+
+## 4. Architecture
+
+```text
++-----------------------------------+       WS (signals:batch, heartbeat)      +------------------------------------+
+| Candidate Browser (React + Vite)  | ---------------------------------------> | Express + Socket.IO Server(s)      |
+| - Exam UI (tagged data-proctor=1) | <--------------------------------------- | - Auth & Zod Validation            |
+| - Detector (4+ techniques)        |       HTTP Fallback (/sessions/:id/sig)  | - Scoring & Debounce Engine        |
+| - Batcher (2.5s flush)            |                                          +------------------+-----------------+
++-----------------------------------+                                                             |
+                                                                          +-----------------------+-----------------------+
++-----------------------------------+       WS (flag:new, session:status,      |                                               |
+| Proctor / Admin Console (React)   | <-------  exam:summary) -----------------+                                               v
+| - Virtualised SessionGrid         |                                  +---------------+                               +---------------+
+| - Live FlagFeed & Drill-Down      | ------- REST (/api/v1/*) ------> |     Redis     |                               |    MongoDB    |
++-----------------------------------+                                  | - Pub/Sub     |                               | - Users       |
+                                                                       | - Live Counts |                               | - Exams       |
+                                                                       | - Signal Win  |                               | - Sessions    |
+                                                                       | - Debounce    |                               | - Flags       |
+                                                                       +---------------+                               | - Config      |
+                                                                                                                       +---------------+
+```
+
+**Key Scaling Decisions:**
+1. **Raw signals never hit MongoDB:** Signals live briefly in Redis sliding-window keys (`15s` TTL). Only raised `Flag` documents (with triggering signal metadata as `evidence`) are persisted to MongoDB.
+2. **Client batching:** Detector buffers signals and flushes every `2500ms` (or immediately on a `HIGH` fingerprint hit, still throttled).
+3. **Virtualised Proctor Grid:** Proctor UI renders only visible tiles via `@tanstack/react-virtual` and applies delta updates from `session:status` and `flag:new`.
+
+---
+
+## 5. Database Models (MongoDB / Mongoose)
+
+### `users`
+| Field | Type | Notes |
+|---|---|---|
+| `name` | String | Required, trimmed |
+| `email` | String | Required, unique, lowercase |
+| `passwordHash` | String | `bcrypt` hash (never returned in API) |
+| `role` | Enum | `CANDIDATE` \| `PROCTOR` \| `ADMIN` |
+| `isActive` | Boolean | Default `true` |
+
+### `exams`
+| Field | Type | Notes |
+|---|---|---|
+| `title` | String | Required |
+| `startAt`, `endAt` | Date | Exam active window |
+| `sensitivity` | Enum | `LOW` \| `MEDIUM` \| `HIGH` (default `MEDIUM`) |
+| `candidateIds` | `[ObjectId]` | Ref `User` |
+| `proctorIds` | `[ObjectId]` | Ref `User` |
+| `fingerprintSetId` | ObjectId | Optional config reference |
+| `createdBy` | ObjectId | Ref `User` |
+
+### `sessions`
+| Field | Type | Notes |
+|---|---|---|
+| `examId` | ObjectId | Ref `Exam` |
+| `candidateId` | ObjectId | Ref `User` (compound index `{ examId: 1, candidateId: 1 }`) |
+| `status` | Enum | `ONLINE` \| `OFFLINE` \| `ENDED` |
+| `focused` | Boolean | Default `true` |
+| `startedAt`, `endedAt`, `lastHeartbeat` | Date | Lifecycle timestamps |
+| `flagCount` | Number | Denormalised counter (default `0`) |
+| `maxSeverity` | Enum | `NONE` \| `LOW` \| `MED` \| `HIGH` (default `NONE`) |
+| `userAgent` | String | Captured on start |
+| `screen` | Object | `{ width, height }` captured on start |
+
+### `flags`
+| Field | Type | Notes |
+|---|---|---|
+| `sessionId` | ObjectId | Ref `Session`, indexed |
+| `examId` | ObjectId | Ref `Exam`, indexed |
+| `code` | String | Primary flag code (e.g., `KNOWN_FINGERPRINT`, `OVERLAY_SHAPE`) |
+| `severity` | Enum | `LOW` \| `MED` \| `HIGH` |
+| `score` | Number | Computed window score |
+| `evidence` | Object | `{ signals: [...], signature, summary }` (no raw DOM/keystrokes) |
+| `raisedAt` | Date | Timestamp |
+| `reviewed` | Boolean | Default `false` |
+| `reviewedBy` | ObjectId | Ref `User` |
+| `note` | String | Proctor review note |
+| `verdict` | Enum | `PENDING` \| `SUSPICIOUS` \| `CLEARED` |
+
+### `fingerprints`
+| Field | Type | Notes |
+|---|---|---|
+| `name` | String | Display name (e.g. `Sider AI Sidebar`) |
+| `tool` | String | Tool key (e.g. `sider`, `cluely`, `grammarly`) |
+| `matcherType` | Enum | `SELECTOR` \| `IFRAME_SRC` \| `GLOBAL_VAR` |
+| `matcher` | String | CSS selector, `src` prefix, or global property name |
+| `weight` | Number | Signal weight (e.g. `10` for AI overlays, `3` for allowed tools) |
+| `severity` | Enum | `LOW` \| `MED` \| `HIGH` |
+| `isActive` | Boolean | Default `true` |
+
+### `thresholds`
+| Field | Type | Notes |
+|---|---|---|
+| `sensitivity` | Enum | `LOW` \| `MEDIUM` \| `HIGH` (unique) |
+| `windowMs` | Number | Sliding window duration (default `15000`) |
+| `lowScore` | Number | Score for `LOW` flag (e.g. LOW: 6, MEDIUM: 4, HIGH: 2) |
+| `medScore` | Number | Score for `MED` flag (e.g. LOW: 10, MEDIUM: 7, HIGH: 5) |
+| `highScore` | Number | Score for `HIGH` flag (e.g. LOW: 14, MEDIUM: 10, HIGH: 8) |
+| `debounceMs` | Number | Per-overlay cooldown (default `30000`) |
+
+---
+
+## 6. REST API Specification (`/api/v1`)
+**Conventions:**
+- Success: `{ success: true, data: ..., message?: string }`
+- Error: `{ success: false, error: { code: string, message: string, details?: [...] } }`
+- Auth: `HttpOnly` cookie (`accessToken`) for browser + `Authorization: Bearer <token>` supported for WebSocket/load-test clients.
+
+| Method | Endpoint | Access | Purpose |
+|---|---|---|---|
+| `GET` | `/health` | Public | Server + MongoDB + Redis health check |
+| `POST` | `/auth/register` | Public | Register user (defaults to `CANDIDATE`) |
+| `POST` | `/auth/login` | Public | Authenticate & issue JWT cookie + token |
+| `POST` | `/auth/logout` | Authenticated | Clear auth cookie |
+| `GET` | `/auth/me` | Authenticated | Current user profile |
+| `POST` | `/exams` | Admin | Create exam |
+| `GET` | `/exams` | Authenticated | List exams (filtered by role assignment) |
+| `GET` | `/exams/:id` | Proctor, Admin, Assigned Candidate | Exam details + live summary |
+| `PATCH` | `/exams/:id` | Admin | Update exam / assign candidates & proctors |
+| `POST` | `/exams/:id/sessions` | Candidate | Start or resume monitored session; returns `sessionId` + WS token |
+| `POST` | `/sessions/:id/end` | Candidate | End session |
+| `GET` | `/exams/:id/sessions` | Proctor, Admin | Paginated sessions (`?page=1&limit=20&sort=-flagCount&search=`) |
+| `POST` | `/sessions/:id/signals` | Candidate | HTTP fallback for batched signals if WS disconnects |
+| `GET` | `/sessions/:id/flags` | Proctor, Admin | Flag timeline with evidence for a session |
+| `PATCH` | `/flags/:id` | Proctor, Admin | Mark reviewed, add note, set verdict (`SUSPICIOUS` \| `CLEARED`) |
+| `GET` | `/admin/fingerprints` | Admin | List fingerprints & thresholds |
+| `POST` | `/admin/fingerprints` | Admin | Add fingerprint |
+| `PATCH` | `/admin/fingerprints/:id` | Admin | Update/toggle fingerprint |
+| `PATCH` | `/admin/thresholds/:sensitivity` | Admin | Update sensitivity thresholds |
+| `GET` | `/exams/:id/report` | Proctor (own), Admin | Integrity report JSON or `?format=csv\|pdf` export |
+
+---
+
+## 7. Application Pages
+1. `/login` & `/register` — Authentication forms with Zod validation & inline errors.
+2. `/candidate/exams` — Assigned exams list.
+3. `/candidate/exam/:examId` — Integrity notice gate → clean exam-taking UI (MCQ/text questions, timer, persistent `"Integrity monitoring is active"` badge, detector active).
+4. `/proctor/console/:examId` — Live proctor console: header with live counts (`online`, `flagged`, `bySeverity`), virtualised `SessionGrid` of candidate tiles (status dot + icon + flag count + pulse), live `FlagFeed` sidebar.
+5. `/proctor/session/:sessionId` — Candidate drill-down: connection/focus status, severity-coloured `Timeline` with evidence, notes box, mark reviewed & verdict controls.
+6. `/admin/exams` — Create/edit exam, searchable candidate & proctor assignment, sensitivity selector.
+7. `/admin/fingerprints` — Table of extension fingerprints & threshold configuration.
+8. `/exams/:examId/report` — Post-exam per-candidate summary, flags-by-type chart, CSV/PDF export.
+
+---
+
+## 8. Detection Signals & Honest Limitations
+
+### Implemented Techniques
+| # | Technique | Signal Codes | What It Detects |
+|---|---|---|---|
+| 1 | **MutationObserver** | `FIXED_HIGH_Z_NODE`, `FOREIGN_ROOT_NODE` | Newly added DOM nodes on `document.body`/`<html>` with `position: fixed\|absolute`, `z-index > 9999`, large area (`>= 15%`), excluding `[data-proctor="1"]`. |
+| 2 | **Periodic Computed-Style Scan** | `FIXED_HIGH_Z_SCAN` | Existing/toggled overlays with `position: fixed`, `z-index > 9999`, and large bounding box. |
+| 3 | **Known-Extension Fingerprints** | `KNOWN_FINGERPRINT` | Known selectors, `iframe[src^="chrome-extension://"]`, and known global variables (Sider, Cluely, Grammarly, etc.). |
+| 4 | **Focus / Visibility** | `WINDOW_BLUR`, `TAB_HIDDEN` | `window.blur` and `document.visibilitychange` when candidate interacts with an overlay or leaves tab. |
+| 5 | **Shadow DOM & Paste (Supporting)** | `OPEN_SHADOW_ROOT`, `LARGE_PASTE` | Unexpected open `element.shadowRoot` on foreign nodes; large clipboard paste events (length only, never pasted text). |
+
+### Honest Limitations
+- **Closed Shadow DOM (`mode: 'closed'`):** In-page JS cannot inspect `element.shadowRoot` if an extension creates a closed shadow root.
+- **Native OS Overlays:** Standalone desktop apps (e.g., external floating windows outside the browser DOM) are invisible to DOM/JS detectors; only indirect focus loss (`WINDOW_BLUR`) may appear.
+- **Stealth Extensions:** Extensions running purely in background/service-worker scripts without injecting DOM nodes, iframes, or globals cannot be detected from the exam page.
+
+---
+
+## 9. Scoring & Debouncing Rules
+- **Signal Weights (defaults):**
+  - `KNOWN_FINGERPRINT`: `10` (or lower if configured for allowed tools like Grammarly)
+  - `FIXED_HIGH_Z_NODE` / `FIXED_HIGH_Z_SCAN`: `5`
+  - `FOREIGN_ROOT_NODE` / `OPEN_SHADOW_ROOT`: `4`
+  - `WINDOW_BLUR` / `TAB_HIDDEN` / `LARGE_PASTE`: `2`
+- **Sliding Window:** Redis stores recent signals per session (`15s` TTL). Total score in window is compared against the exam's `Threshold` (`LOW` / `MEDIUM` / `HIGH` sensitivity).
+- **Severity Mapping:**
+  - `HIGH`: `score >= highScore` or `KNOWN_FINGERPRINT` (when not low-severity tool)
+  - `MED`: `score >= medScore`
+  - `LOW`: `score >= lowScore`
+- **Debouncing:** A Redis key `debounce:<sessionId>:<signature>` (TTL `30s`) prevents the same persistent overlay from raising duplicate flags every batch; it flags on initial appearance and on meaningful change.
+
+---
+
+## 10. WebSocket Events (Socket.IO)
+| Event | Direction | Payload |
+|---|---|---|
+| `session:join` | candidate → server | `{ sessionId, token }` |
+| `signals:batch` | candidate → server | `{ sessionId, signals: [{ code, severity, t, meta }] }` |
+| `heartbeat` | candidate → server | `{ sessionId, focused: boolean }` |
+| `proctor:join` | proctor → server | `{ examId }` |
+| `flag:new` | server → proctors | `{ flagId, sessionId, candidate, severity, code, score, raisedAt, evidence }` |
+| `session:status` | server → proctors | `{ sessionId, status, focused, flagCount, maxSeverity }` |
+| `exam:summary` | server → proctors | `{ examId, online, flaggedCount, bySeverity: { LOW, MED, HIGH } }` |
+
+---
+
+## 11. Implementation Order
+1. **Phase 1 — Foundation:** Repo/Git setup, `.env.example`, server & client scaffolding, MongoDB + Redis connections, `User` auth (`/auth/*`), `Exam` & `Session` models/routes, minimal candidate exam UI + Socket.IO room join.
+2. **Phase 2 — Client Detector:** `observers.ts`, `scanner.ts`, `fingerprints.ts`, `batcher.ts`, `[data-proctor="1"]` tagging, HTTP fallback.
+3. **Phase 3 — Scoring & Realtime:** Redis signal window, scoring + debounce engine, `flag:new` / `session:status` / `exam:summary` push, proctor live console + drill-down + review workflow.
+4. **Phase 4 — Scale & Admin Config:** `@socket.io/redis-adapter`, virtualised `SessionGrid`, admin fingerprint/threshold manager, 500-client load test + `docs/LOAD_TEST_REPORT.md`.
+5. **Phase 5 — Reports, Demo Extension & Polish:** CSV/PDF integrity report export, `demo-extension/`, `README.md`, `PROMPTS.md`, final verification.
