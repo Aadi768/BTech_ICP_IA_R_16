@@ -54,7 +54,7 @@ The **Browser Overlay Detection Dashboard** is an exam-integrity monitoring syst
 +-----------------------------------+       WS (signals:batch, heartbeat)      +------------------------------------+
 | Candidate Browser (React + Vite)  | ---------------------------------------> | Express + Socket.IO Server(s)      |
 | - Exam UI (tagged data-proctor=1) | <--------------------------------------- | - Auth & Zod Validation            |
-| - Detector (4+ techniques)        |       HTTP Fallback (/sessions/:id/sig)  | - Scoring & Debounce Engine        |
+| - Detector (4+ techniques)        | HTTP Fallback (/sessions/:id/signals)    | - Scoring & Debounce Engine        |
 | - Batcher (2.5s flush)            |                                          +------------------+-----------------+
 +-----------------------------------+                                                             |
                                                                           +-----------------------+-----------------------+
@@ -103,7 +103,7 @@ The **Browser Overlay Detection Dashboard** is an exam-integrity monitoring syst
 | Field | Type | Notes |
 |---|---|---|
 | `examId` | ObjectId | Ref `Exam` |
-| `candidateId` | ObjectId | Ref `User` (compound index `{ examId: 1, candidateId: 1 }`) |
+| `candidateId` | ObjectId | Ref `User`; unique compound index `{ examId: 1, candidateId: 1 }` (`unique: true`) |
 | `status` | Enum | `ONLINE` \| `OFFLINE` \| `ENDED` |
 | `focused` | Boolean | Default `true` |
 | `startedAt`, `endedAt`, `lastHeartbeat` | Date | Lifecycle timestamps |
@@ -111,6 +111,8 @@ The **Browser Overlay Detection Dashboard** is an exam-integrity monitoring syst
 | `maxSeverity` | Enum | `NONE` \| `LOW` \| `MED` \| `HIGH` (default `NONE`) |
 | `userAgent` | String | Captured on start |
 | `screen` | Object | `{ width, height }` captured on start |
+
+**Session Resume Rule:** One candidate can have at most **one resumable session per exam** (enforced by the unique compound index `{ examId: 1, candidateId: 1 }`). Calling `POST /exams/:id/sessions` within the active exam window resumes an existing `ONLINE`/`OFFLINE` session with the same `sessionId` and issues a fresh WS token; `ENDED` sessions cannot be resumed.
 
 ### `flags`
 | Field | Type | Notes |
@@ -142,11 +144,13 @@ The **Browser Overlay Detection Dashboard** is an exam-integrity monitoring syst
 | Field | Type | Notes |
 |---|---|---|
 | `sensitivity` | Enum | `LOW` \| `MEDIUM` \| `HIGH` (unique) |
-| `windowMs` | Number | Sliding window duration (default `15000`) |
-| `lowScore` | Number | Score for `LOW` flag (e.g. LOW: 6, MEDIUM: 4, HIGH: 2) |
-| `medScore` | Number | Score for `MED` flag (e.g. LOW: 10, MEDIUM: 7, HIGH: 5) |
-| `highScore` | Number | Score for `HIGH` flag (e.g. LOW: 14, MEDIUM: 10, HIGH: 8) |
-| `debounceMs` | Number | Per-overlay cooldown (default `30000`) |
+| `windowMs` | Number | Sliding window duration in ms (default `15000`) |
+| `lowScore` | Number | Minimum window score to raise a `LOW` flag (e.g., LOW: `6`, MEDIUM: `4`, HIGH: `2`) |
+| `medScore` | Number | Minimum window score to raise a `MED` flag (e.g., LOW: `10`, MEDIUM: `7`, HIGH: `5`) |
+| `highScore` | Number | Minimum window score to raise a `HIGH` flag (e.g., LOW: `14`, MEDIUM: `10`, HIGH: `8`) |
+| `debounceMs` | Number | Per-overlay cooldown in ms (default `30000`) |
+
+*Threshold invariant:* `lowScore <= medScore <= highScore`. Higher exam sensitivity (`HIGH`) lowers these score thresholds so flags trigger earlier without altering client detectors.
 
 ---
 
@@ -155,11 +159,13 @@ The **Browser Overlay Detection Dashboard** is an exam-integrity monitoring syst
 - Success: `{ success: true, data: ..., message?: string }`
 - Error: `{ success: false, error: { code: string, message: string, details?: [...] } }`
 - Auth: `HttpOnly` cookie (`accessToken`) for browser + `Authorization: Bearer <token>` supported for WebSocket/load-test clients.
+- **Public registration role guard:** `POST /auth/register` always assigns `role: "CANDIDATE"` server-side and rejects or ignores any client-supplied `role` field (`ADMIN` and `PROCTOR` accounts are provisioned only via seed script or Admin action).
+- **Proctor exam-assignment guard:** All proctor-accessible endpoints (`GET /exams/:id`, `GET /exams/:id/sessions`, `GET /sessions/:id/flags`, `PATCH /flags/:id`, `GET /exams/:id/report`) verify that the authenticated `PROCTOR` is in `exam.proctorIds` (while `ADMIN` has explicit full access).
 
 | Method | Endpoint | Access | Purpose |
 |---|---|---|---|
 | `GET` | `/health` | Public | Server + MongoDB + Redis health check |
-| `POST` | `/auth/register` | Public | Register user (defaults to `CANDIDATE`) |
+| `POST` | `/auth/register` | Public | Register candidate (server forces `CANDIDATE` role) |
 | `POST` | `/auth/login` | Public | Authenticate & issue JWT cookie + token |
 | `POST` | `/auth/logout` | Authenticated | Clear auth cookie |
 | `GET` | `/auth/me` | Authenticated | Current user profile |
@@ -169,10 +175,10 @@ The **Browser Overlay Detection Dashboard** is an exam-integrity monitoring syst
 | `PATCH` | `/exams/:id` | Admin | Update exam / assign candidates & proctors |
 | `POST` | `/exams/:id/sessions` | Candidate | Start or resume monitored session; returns `sessionId` + WS token |
 | `POST` | `/sessions/:id/end` | Candidate | End session |
-| `GET` | `/exams/:id/sessions` | Proctor, Admin | Paginated sessions (`?page=1&limit=20&sort=-flagCount&search=`) |
-| `POST` | `/sessions/:id/signals` | Candidate | HTTP fallback for batched signals if WS disconnects |
-| `GET` | `/sessions/:id/flags` | Proctor, Admin | Flag timeline with evidence for a session |
-| `PATCH` | `/flags/:id` | Proctor, Admin | Mark reviewed, add note, set verdict (`SUSPICIOUS` \| `CLEARED`) |
+| `GET` | `/exams/:id/sessions` | Assigned Proctor, Admin | Paginated sessions (`?page=1&limit=20&sort=-flagCount&search=`) |
+| `POST` | `/sessions/:id/signals` | Candidate (session owner) | HTTP fallback for batched signals if WS disconnects |
+| `GET` | `/sessions/:id/flags` | Assigned Proctor, Admin | Flag timeline with evidence for a session |
+| `PATCH` | `/flags/:id` | Assigned Proctor, Admin | Mark reviewed, add note, set verdict (`SUSPICIOUS` \| `CLEARED`) |
 | `GET` | `/admin/fingerprints` | Admin | List fingerprints & thresholds |
 | `POST` | `/admin/fingerprints` | Admin | Add fingerprint |
 | `PATCH` | `/admin/fingerprints/:id` | Admin | Update/toggle fingerprint |
@@ -195,14 +201,17 @@ The **Browser Overlay Detection Dashboard** is an exam-integrity monitoring syst
 
 ## 8. Detection Signals & Honest Limitations
 
-### Implemented Techniques
-| # | Technique | Signal Codes | What It Detects |
-|---|---|---|---|
-| 1 | **MutationObserver** | `FIXED_HIGH_Z_NODE`, `FOREIGN_ROOT_NODE` | Newly added DOM nodes on `document.body`/`<html>` with `position: fixed\|absolute`, `z-index > 9999`, large area (`>= 15%`), excluding `[data-proctor="1"]`. |
-| 2 | **Periodic Computed-Style Scan** | `FIXED_HIGH_Z_SCAN` | Existing/toggled overlays with `position: fixed`, `z-index > 9999`, and large bounding box. |
-| 3 | **Known-Extension Fingerprints** | `KNOWN_FINGERPRINT` | Known selectors, `iframe[src^="chrome-extension://"]`, and known global variables (Sider, Cluely, Grammarly, etc.). |
-| 4 | **Focus / Visibility** | `WINDOW_BLUR`, `TAB_HIDDEN` | `window.blur` and `document.visibilitychange` when candidate interacts with an overlay or leaves tab. |
-| 5 | **Shadow DOM & Paste (Supporting)** | `OPEN_SHADOW_ROOT`, `LARGE_PASTE` | Unexpected open `element.shadowRoot` on foreign nodes; large clipboard paste events (length only, never pasted text). |
+### Planned Detection Techniques
+| # | Classification | Technique | Signal Codes | What It Detects |
+|---|---|---|---|---|
+| 1 | **Mandatory (P0)** | **MutationObserver** | `FIXED_HIGH_Z_NODE`, `FOREIGN_ROOT_NODE` | Newly added DOM nodes on `document.body`/`<html>` with `position: fixed\|absolute`, `z-index > 9999`, large area (`>= 15%`), excluding `[data-proctor="1"]`. |
+| 2 | **Mandatory (P0)** | **Periodic Computed-Style Scan** | `FIXED_HIGH_Z_SCAN` | Existing/toggled overlays with `position: fixed`, `z-index > 9999`, and large bounding box. |
+| 3 | **Mandatory (P0)** | **Known-Extension Fingerprints** | `KNOWN_FINGERPRINT` | Known selectors, `iframe[src^="chrome-extension://"]`, and known global variables (Sider, Cluely, Grammarly, etc.). |
+| 4 | **Mandatory (P0)** | **Focus / Visibility** | `WINDOW_BLUR`, `TAB_HIDDEN`, `POINTER_LEAVE` | `window.blur`, `document.visibilitychange`, and pointer leaving viewport when interacting with an overlay. |
+| 5 | **Supporting** | **Shadow DOM / Foreign Roots** | `OPEN_SHADOW_ROOT` | Unexpected open `element.shadowRoot` on foreign nodes. |
+| 6 | **Supporting** | **DOM Integrity / Node Count** | `DOM_NODE_DELTA` | Large unexplained node-count deltas relative to exam-start baseline. |
+| 7 | **Supporting** | **Extension-Resource Probing** | `EXTENSION_RESOURCE_HIT` | Best-effort probing of web-accessible `chrome-extension://<id>/...` resources. |
+| 8 | **Supporting** | **DevTools / Paste / Shortcuts** | `DEVTOOLS_OPEN`, `LARGE_PASTE`, `SUSPICIOUS_HOTKEY` | DevTools open heuristics, large paste events (byte/char count only, never pasted text), and known overlay hotkeys. |
 
 ### Honest Limitations
 - **Closed Shadow DOM (`mode: 'closed'`):** In-page JS cannot inspect `element.shadowRoot` if an extension creates a closed shadow root.
@@ -211,18 +220,25 @@ The **Browser Overlay Detection Dashboard** is an exam-integrity monitoring syst
 
 ---
 
-## 9. Scoring & Debouncing Rules
+## 9. Scoring, Validation & Debouncing Rules
+- **Authoritative Server Scoring:** The server **never trusts client-provided severity**. Any severity hint in incoming signals is ignored; the server computes authoritative weights and severity from configured `Fingerprint` weights and server-side scoring rules.
 - **Signal Weights (defaults):**
-  - `KNOWN_FINGERPRINT`: `10` (or lower if configured for allowed tools like Grammarly)
+  - `KNOWN_FINGERPRINT`: configured `Fingerprint.weight` (default `10`; lower for admin-allowed tools such as Grammarly)
   - `FIXED_HIGH_Z_NODE` / `FIXED_HIGH_Z_SCAN`: `5`
-  - `FOREIGN_ROOT_NODE` / `OPEN_SHADOW_ROOT`: `4`
-  - `WINDOW_BLUR` / `TAB_HIDDEN` / `LARGE_PASTE`: `2`
-- **Sliding Window:** Redis stores recent signals per session (`15s` TTL). Total score in window is compared against the exam's `Threshold` (`LOW` / `MEDIUM` / `HIGH` sensitivity).
+  - `FOREIGN_ROOT_NODE` / `OPEN_SHADOW_ROOT` / `EXTENSION_RESOURCE_HIT`: `4`
+  - `DOM_NODE_DELTA`: `3`
+  - `WINDOW_BLUR` / `TAB_HIDDEN` / `POINTER_LEAVE` / `LARGE_PASTE` / `DEVTOOLS_OPEN` / `SUSPICIOUS_HOTKEY`: `2`
+- **Sliding Window:** Redis stores recent signals per session (`windowMs`, default `15s` TTL). Total score in the window is compared against the exam's `Threshold` (`LOW` / `MEDIUM` / `HIGH` sensitivity).
 - **Severity Mapping:**
-  - `HIGH`: `score >= highScore` or `KNOWN_FINGERPRINT` (when not low-severity tool)
-  - `MED`: `score >= medScore`
-  - `LOW`: `score >= lowScore`
-- **Debouncing:** A Redis key `debounce:<sessionId>:<signature>` (TTL `30s`) prevents the same persistent overlay from raising duplicate flags every batch; it flags on initial appearance and on meaningful change.
+  - `HIGH`: `windowScore >= highScore` (or a `KNOWN_FINGERPRINT` configured with `HIGH` severity)
+  - `MED`: `windowScore >= medScore`
+  - `LOW`: `windowScore >= lowScore`
+- **Debouncing:** A Redis key `debounce:<sessionId>:<signature>` (TTL `debounceMs`, default `30s`) prevents the same persistent overlay from raising duplicate flags every batch; it flags on initial appearance and on meaningful change.
+- **Signal Batch Validation:**
+  - `code`: Must match the server's allowlisted signal code enum.
+  - `t`: Must be a finite epoch-ms timestamp within the active exam window (with bounded clock skew, e.g., +/- 60s).
+  - `meta`: Zod-validated plain object of bounded scalar fields only (e.g., `zIndex`, `areaPct`, `tag`, `tool`, `match`, `length`); HTML strings, raw DOM snapshots, and keystroke/text content are rejected.
+  - Payload size: Max `50` signals per batch and max `32 KB` per `signals:batch` frame / HTTP fallback body.
 
 ---
 
@@ -230,12 +246,16 @@ The **Browser Overlay Detection Dashboard** is an exam-integrity monitoring syst
 | Event | Direction | Payload |
 |---|---|---|
 | `session:join` | candidate → server | `{ sessionId, token }` |
-| `signals:batch` | candidate → server | `{ sessionId, signals: [{ code, severity, t, meta }] }` |
+| `signals:batch` | candidate → server | `{ sessionId, signals: [{ code, t, meta }] }` |
 | `heartbeat` | candidate → server | `{ sessionId, focused: boolean }` |
-| `proctor:join` | proctor → server | `{ examId }` |
+| `proctor:join` | proctor/admin → server | `{ examId }` |
 | `flag:new` | server → proctors | `{ flagId, sessionId, candidate, severity, code, score, raisedAt, evidence }` |
 | `session:status` | server → proctors | `{ sessionId, status, focused, flagCount, maxSeverity }` |
 | `exam:summary` | server → proctors | `{ examId, online, flaggedCount, bySeverity: { LOW, MED, HIGH } }` |
+
+### WebSocket Authorization & Room Isolation
+- **Candidate connections (`session:join`):** Authenticated via JWT / WS token; server verifies `session.candidateId === user.id` and `session.status !== 'ENDED'`. Candidate sockets join only their own session channel/room and **must never** join `exam:<examId>:proctors` or receive `flag:new`, `session:status`, or `exam:summary` broadcasts.
+- **Proctor & Admin connections (`proctor:join`):** Server verifies `user.role === 'PROCTOR'` with `user.id` in `exam.proctorIds`, or explicit `user.role === 'ADMIN'` authorization. Only authorized proctor/admin sockets may join `exam:<examId>:proctors`.
 
 ---
 

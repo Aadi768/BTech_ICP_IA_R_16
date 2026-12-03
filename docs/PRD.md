@@ -37,14 +37,14 @@ Traditional tab-switch detection misses these extensions entirely because the ov
 ### Permission Matrix
 | Action | Candidate | Proctor | Admin |
 |---|---|---|---|
-| Take monitored exam | Allowed | — | — |
-| View live session grid | — | Allowed | Allowed |
-| View a candidate's flag timeline | — | Allowed | Allowed |
-| Mark flag reviewed / add note | — | Allowed | Allowed |
+| Take monitored exam | Allowed (assigned) | — | — |
+| View live session grid | — | Allowed (assigned exams) | Allowed |
+| View a candidate's flag timeline | — | Allowed (assigned exams) | Allowed |
+| Mark flag reviewed / add note | — | Allowed (assigned exams) | Allowed |
 | Create / configure exam | — | — | Allowed |
 | Manage fingerprint list & thresholds | — | — | Allowed |
 | Assign candidates / proctors | — | — | Allowed |
-| Export integrity report | — | Own exams | Allowed |
+| Export integrity report | — | Assigned exams | Allowed |
 
 ---
 
@@ -205,8 +205,9 @@ No single check is reliable on its own. The client must combine **at least 4 of 
 | **Monitored Exam Session (`SESS-1`, `CAND-1`, `PRIV-1`)** | Candidate sees the `"Integrity monitoring is active"` notice, starts the exam, answers MCQ/text questions with a timer, and maintains a live session without keystroke or screen capture. Reconnecting within the exam window resumes the same session. |
 | **Layered Detector (`DET-1`, `DET-2`)** | >= 4 detection techniques run with low CPU; app UI elements (`data-proctor="1"`) are excluded; signals are batched every 2–3s (never per mutation) and fall back to HTTP if WebSocket drops. |
 | **Scoring & Debouncing (`DET-3`)** | Server weights signals in a sliding window against the exam's sensitivity threshold, raises `LOW`/`MED`/`HIGH` flags with evidence, and debounces persistent overlays so one overlay does not spam repeated flags. |
-| **Real-Time Proctor Console (`RT-1`, `RT-2`, `DASH-1`)** | New flags and status changes appear on the proctor dashboard within ~1–2 seconds; candidate tile updates colour + icon + count; virtualised grid handles hundreds of tiles without full re-renders; multi-instance sync works via Redis pub/sub. |
-| **Drill-Down & Review (`DASH-2`)** | Proctor can open any candidate's timeline, inspect evidence per flag, add notes, and mark flags reviewed with `SUSPICIOUS` or `CLEARED` verdict. |
+| **Real-Time Proctor Console (`RT-1`, `DASH-1`) [P0]** | New flags and status changes appear on the proctor dashboard within ~1–2 seconds; candidate tile updates colour + icon + count; virtualised grid handles hundreds of tiles without full re-renders; only assigned proctors (and explicitly authorized admins) can subscribe to an exam room. |
+| **Multi-Instance Pub/Sub (`RT-2`) [P1]** | Redis pub/sub adapter synchronizes `flag:new`, `session:status`, and `exam:summary` across multiple backend server instances. |
+| **Drill-Down & Review (`DASH-2`) [P0]** | Assigned proctors (and admins) can open a candidate's timeline, inspect evidence per flag, add notes, and mark flags reviewed with `SUSPICIOUS` or `CLEARED` verdict; unassigned proctors are denied (`403`). |
 | **Heartbeat & Presence (`HB-1`)** | Candidate heartbeats keep session `ONLINE`; missed heartbeats mark the session `OFFLINE`; tab-focus loss is surfaced; reconnection restores `ONLINE` status. |
 | **Admin Config & Reports (`CFG-1`, `REP-1`)** | Admin can add/edit fingerprints and thresholds without redeploying; Admin (and Proctor for own exams) can view per-candidate integrity summaries and export `CSV`/`PDF`. |
 | **Scale Proof & Demo (`SCALE-1`, `EXT-1`)** | Load test demonstrates concurrent connections toward 500 with recorded latency/CPU/memory in `docs/LOAD_TEST_REPORT.md`; demo overlay extension/script reproduces a live detection end-to-end. |
